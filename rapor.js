@@ -1,9 +1,9 @@
 // Olaylar, düşüş nedenleri ve yazılı özet (rapor.py'nin tarayıcı sürümü)
-import { ortalama, ortanca } from "./skor.js";
+import { ESNEME_MAR, araliklar, ortalama, ortanca } from "./skor.js";
 
 export const AYAR = {
-  esik: 70, // skor bunun altındaysa "dikkatsiz"
-  esnemeMar: 0.30, esnemeSn: 0.7, // ağız bu kadar açık, en az bu kadar sürerse esneme
+  esik: 78, // skor bunun altındaysa "dikkatsiz"
+  esnemeMar: ESNEME_MAR, esnemeSn: 0.7, // ağız bu kadar açık, en az bu kadar sürerse esneme
   gozOran: 0.50, gozSn: 2, // göz, kişinin normalinin yarısından az açık
   bakma: 0.80, bakmaSn: 2, asagiSn: 3, yokSn: 3, // 1.0 = 25° yana ya da 22° aşağı/yukarı; süreler ilk ve son kare arası
   grupDusus: 0.20, grupSn: 4, // grup skoru normalinin %20 altında
@@ -16,6 +16,7 @@ const KISA = { esneme: "esnedi", goz: "gözlerini kapattı", bakma: "başka yere
 const UZUN = { ...KISA, goz: "gözlerini kapattı (uyukluyor olabilir)", asagi: "aşağı baktı (not alıyor olabilir)", yok: "yüzü görünmedi (dönmüş, eğilmiş ya da kadrajdan çıkmış olabilir)" };
 
 export const sureYaz = (sn) => `${Math.floor(sn / 60)}:${String(Math.floor(sn % 60)).padStart(2, "0")}`; // 75 -> "1:15"
+const olcusuz = (s) => s.yuzYok || Number.isNaN(s.skor);
 const tam = (x) => x.toFixed(0);
 const tekil = (d) => [...new Set(d)];
 
@@ -25,20 +26,6 @@ export function yumusat(d, w) { // ortalanmış kayan ortalama, ölçülemeyen k
     const p = d.slice(Math.max(0, i + sag - w + 1), i + sag + 1).filter((x) => !Number.isNaN(x));
     return p.length >= enAz ? ortalama(p) : NaN;
   });
-}
-
-/** Aralıklar: koşulun doğru kaldığı [başlangıç, bitiş] süreleri. Tek karelik kesintiler birleştirilir. */
-function araliklar(zaman, kosul, enAz, bosluk = 0.9) {
-  const ham = [];
-  let bas = null, son = null;
-  zaman.forEach((t, i) => {
-    if (!kosul(i)) return;
-    if (bas !== null && t - son > bosluk) { ham.push([bas, son]); bas = null; }
-    bas ??= t;
-    son = t;
-  });
-  if (bas !== null) ham.push([bas, son]);
-  return ham.filter(([b, s]) => s - b >= enAz);
 }
 
 /** kisiler: [{id, ad, renk, v}] -> rapordaki her şey */
@@ -57,18 +44,25 @@ export function incele(kisiler) {
   // ---------- Olaylar ----------
   const olaylar = [];
   for (const k of kisiler) {
-    const ekle = (tip, b, s) => olaylar.push({ id: k.id, kim: k.ad, tip, bas: b, bit: s, aciklama: UZUN[tip] });
-    const v = k.v, esneme = araliklar(k.t, (i) => v[i].mar > a.esnemeMar, a.esnemeSn);
-    esneme.forEach(([b, s]) => ekle("esneme", b, s));
+    const ekle = (tip, b, s, kisa = KISA[tip], aciklama = UZUN[tip], uzun = false) => olaylar.push({ id: k.id, kim: k.ad, tip, bas: b, bit: s, kisa, aciklama, uzun });
+    const v = k.v, esneme = araliklar(k.t, (i) => v[i].mar > a.esnemeMar || v[i].kapaliEsneme, a.esnemeSn);
+    for (const [b, s] of esneme) {
+      if (v.some((x) => x.kapaliEsneme && x.t >= b && x.t <= s)) ekle("esneme", b, s, "ağzını eliyle kapatıp esnedi", "muhtemelen esnedi (ağzını eliyle kapattı)");
+      else ekle("esneme", b, s);
+    }
     for (const [b, s] of araliklar(k.t, (i) => v[i].gozOran < a.gozOran && !v[i].asagi, a.gozSn))
       if (!esneme.some(([eb, es]) => b < es + 3 && s > eb - 1.5)) ekle("goz", b, s); // esnerken göz kısılır, sayma
     // baş çok dönünce yüz ölçülemez; bu yüzden "dönük" ve "ölçülemedi" kareleri birlikte aranır
-    for (const [b, s] of araliklar(k.t, (i) => v[i].sapma > a.bakma || Number.isNaN(v[i].skor), Math.min(a.bakmaSn, a.asagiSn, a.yokSn))) {
+    for (const [b, s] of araliklar(k.t, (i) => v[i].sapma > a.bakma || olcusuz(v[i]), Math.min(a.bakmaSn, a.asagiSn, a.yokSn))) {
       const ic = v.filter((x) => x.t >= b && x.t <= s), oran = (f) => ic.filter(f).length / ic.length;
       // yüz kaybolurken baş yana dönükse kişi kadrajdan çıkmamış, başını çevirmiştir
-      const tip = oran((x) => Number.isNaN(x.skor)) > 0.6 && !ic.some((x) => Math.abs(x.dy) > 25) ? "yok" : oran((x) => x.asagi) > 0.4 ? "asagi" : "bakma";
-      if (s - b >= a[tip + "Sn"]) ekle(tip, b, s);
+      const tip = oran(olcusuz) > 0.6 && !ic.some((x) => Math.abs(x.dy) > 25) ? "yok" : oran((x) => x.asagi) > 0.4 ? "asagi" : "bakma";
+      if (s - b < a[tip + "Sn"]) continue;
+      if (tip === "asagi" && ic.some((x) => x.koruma.includes("uzun_asagi"))) ekle(tip, b, s, "aşağı baktı", "uzun süre aşağı baktı", true); else ekle(tip, b, s);
     }
+    for (const [b, s] of araliklar(k.t, (i) => v[i].gozKaydi, 0)) // baş dönüklüğü olarak yazıldıysa tekrar yazılmaz
+      if (!olaylar.some((o) => o.id === k.id && ["bakma", "asagi", "yok"].includes(o.tip) && b < o.bit && s > o.bas))
+        ekle("bakma", b, s, "gözüyle başka yere baktı", "başı sabitken gözüyle başka yere baktı");
   }
   if (kisiler.length > 1) {
     const g = yumusat(grupHam, Math.max(1, w >> 1)), normal = ortanca(g);
@@ -91,8 +85,8 @@ export function incele(kisiler) {
       kayip[o.tip] = (kayip[o.tip] ?? 0) + ic.filter((s) => s.t >= o.bas && s.t <= o.bit).reduce((x, s) => x + 100 - (s.skor || 0), 0);
     const tipler = Object.keys(kayip).sort((x, y) => (y === "esneme") - (x === "esneme") || kayip[y] - kayip[x]);
     if (tipler.length) return tipler.slice(0, 2).map((x) => KISA[x]);
-    const pay = [["kısa süre başını çevirdi", 0.45 * ortalama(ic.map((s) => s.hp))], ["gözlerini kıstı", 0.35 * ortalama(ic.map((s) => s.ep))],
-      ["konuşuyor olabilir", 0.2 * ortalama(ic.map((s) => s.mp))]];
+    const pay = [["kısa süre başını çevirdi", 0.37 * ortalama(ic.map((s) => s.hp))], ["gözlerini kıstı", 0.33 * ortalama(ic.map((s) => s.ep))],
+      ["konuşuyor olabilir", 0.3 * ortalama(ic.map((s) => s.mp))]];
     return [pay.reduce((x, y) => ((y[1] || 0) > (x[1] || 0) ? y : x))[0]];
   };
   const dususler = [];
@@ -111,6 +105,14 @@ export function incele(kisiler) {
     dususler.push(...benim);
   }
   const secDusus = (enCok) => [...dususler].sort((x, y) => y.esneme - x.esneme || x.skor - y.skor).slice(0, enCok).sort((x, y) => x.t - y.t);
+
+  // ---------- En dikkatsiz anlar: en uzun süren başta. Kısa süre aşağı bakan not alıyor olabilir, yarışa girmez ----------
+  const anlar = kisiler.flatMap((k) => k.olay.filter((o) => o.tip !== "asagi" || o.uzun).map((o) => {
+    const kayip = 100 - ortalama(k.v.filter((s) => s.t >= o.bas && s.t <= o.bit).map((s) => s.skor)), sure = Math.max(1, Math.round(o.bit - o.bas));
+    return { k, o, anahtar: `${k.id}_${o.tip}_${o.bas}_${o.bit}`, sure, kayip: kayip || 0, yazi: `${sure} saniye boyunca ${o.kisa}`, ne: `${sureYaz(o.bas)}–${sureYaz(o.bit)}` };
+  })).sort((x, y) => (y.o.bit - y.o.bas) - (x.o.bit - x.o.bas) || y.kayip - x.kayip);
+  // kürsüde herkes en uzun anıyla bir kez yer alır; kayıtta tek kişi varsa onun en uzun üç anı çıkar
+  const kursu = (kisiler.length > 1 ? anlar.filter((x, i) => anlar.findIndex((y) => y.k === x.k) === i) : anlar).slice(0, 3);
 
   // ---------- Yazılı özet ----------
   const ozet = [`Kayıt ${sureYaz(son)} uzunluğunda, ${kisiler.length} kişi takip edildi. Ortalama odak skoru 100 üzerinden ${tam(ortalama(kisiler.flatMap((k) => k.v.map((s) => s.skor))))}.`];
@@ -138,8 +140,12 @@ export function incele(kisiler) {
   for (const k of kisiler) {
     const v = k.v.filter((s) => !Number.isNaN(s.skor)), say = (f) => v.filter(f).length;
     const s = { ad: k.ad, sabit: say((x) => x.ear < 0.2), kisisel: say((x) => x.gozOran < a.gozOran), not: say((x) => x.koruma.includes("not_alma")),
-      konusma: say((x) => x.koruma.includes("konusma")), yok: 100 * (1 - v.length / k.v.length) };
+      konusma: say((x) => x.koruma.includes("konusma")), yok: 100 * k.v.filter(olcusuz).length / k.v.length };
     alarm.push(s);
+    for (const [kod, m] of [[2, "güneş gözlüğü takılıydı; gözü ölçülemedi, skor yalnız kafa ve ağızdan hesaplandı."], [1, "şeffaf gözlük takılıydı; gözü normal şekilde ölçüldü."]]) {
+      const ara = araliklar(k.t, (i) => k.v[i].gozluk === kod, 1.5, 5);
+      if (ara.length) notlar.push(`${k.ad}: ${ara.map(([b, e]) => `${sureYaz(b)}–${sureYaz(e)}`).join(", ")} arasında ${m}`);
+    }
     if (s.sabit >= 10 && s.sabit > 2 * s.kisisel) notlar.push(`${k.ad}: herkese aynı göz eşiği uygulansaydı ${s.sabit} kare "göz kapalı" sayılacaktı, kişiye özel eşikle ${s.kisisel}. Gözlük, göz şekli ya da aşağı bakış olabilir.`);
     if (s.not >= 5) notlar.push(`${k.ad}: ${s.not} karede başı aşağı eğikti; not alıyor olabilir diye skoru daha az düşürüldü.`);
     if (s.konusma >= 5) notlar.push(`${k.ad}: ${s.konusma} karede ağzı biraz açıktı; konuşma sayılıp skoru daha az düşürüldü.`);
@@ -152,8 +158,9 @@ export function incele(kisiler) {
   const isi = { dilim, bas: Array.from({ length: n }, (_, i) => (ilkDilim + i) * dilim),
     satir: kisiler.map((k) => Array.from({ length: n }, (_, i) => ortalama(k.v.filter((s) => Math.floor(s.t / dilim) === ilkDilim + i).map((s) => s.skor)))) };
 
-  return { kisiler, zamanlar, son, grup, olaylar, secDusus, ozet, alarm, notlar, isi,
+  return { kisiler, zamanlar, son, grup, olaylar, anlar, kursu, secDusus, ozet, alarm, notlar, isi,
     ort: ortalama(kisiler.flatMap((k) => k.v.map((s) => s.skor))),
+    anYazi: anlar.slice(0, 10).map((x) => `${x.k.ad} ${x.yazi} (${x.ne})`),
     dususYazi: secDusus(30).map((d) => `${sureYaz(d.t)} – ${d.k.ad} ${d.neden.join(" ve ")} (skor ${tam(d.skor)})`) };
 }
 
@@ -168,18 +175,20 @@ export function isiRengi(skor) {
 // ---------- CSV ----------
 const NOKTA = ["nose_tip", "chin", "left_eye_outer", "right_eye_outer", "left_mouth", "right_mouth"].flatMap((n) => [n + "_x", n + "_y"]);
 const BASLIK = ["zaman_sn", "kare_no", "kisi_id", "ear", "mar", "kare_w", "kare_h", ...NOKTA];
+const EK = ["gozluk", "bebek_x1", "bebek_y1", "bebek_x2", "bebek_y2", "goz_px", "el_agizda"]; // eski ölçüm dosyalarında bunlar yok
 
 export function csvOku(yazi) {
   const [bas, ...satir] = yazi.replace(/^\uFEFF/, "").trim().split(/\r?\n/).map((s) => s.split(","));
   const yer = BASLIK.map((b) => bas.indexOf(b));
   if (yer.some((i, j) => i < 0 && BASLIK[j] !== "kare_no")) throw new Error("Bu dosya siteden indirilen ölçüm dosyasına (olcumler.csv) benzemiyor.");
   const say = (x) => (x === "" || x === undefined ? NaN : Number(x));
+  const ekYer = EK.map((b) => bas.indexOf(b));
   return satir.map((s) => {
-    const d = yer.map((i) => say(s[i]));
-    return { t: d[0], id: d[2], ear: d[3], mar: d[4], w: d[5], h: d[6], poz: d.slice(7) };
+    const d = yer.map((i) => say(s[i])), [gozluk, x1, y1, x2, y2, gozPx, el] = ekYer.map((i) => say(s[i]));
+    return { t: d[0], id: d[2], ear: d[3], mar: d[4], w: d[5], h: d[6], poz: d.slice(7), gozluk, bebek: [x1, y1, x2, y2], gozPx, el };
   }).filter((s) => !Number.isNaN(s.t + s.id));
 }
 const yaz = (x, n) => (Number.isNaN(x) ? "" : String(+x.toFixed(n)));
-export const olcumCsv = (ham) => [BASLIK.join(","), ...ham.map((s, i) => [yaz(s.t, 2), i, s.id, yaz(s.ear, 4), yaz(s.mar, 4), yaz(s.w, 0), yaz(s.h, 0), ...s.poz.map((p) => yaz(p, 2))].join(","))].join("\n");
+export const olcumCsv = (ham) => [[...BASLIK, ...EK].join(","), ...ham.map((s, i) => [yaz(s.t, 2), i, s.id, yaz(s.ear, 4), yaz(s.mar, 4), yaz(s.w, 0), yaz(s.h, 0), ...s.poz.map((p) => yaz(p, 2)), yaz(s.gozluk, 0), ...s.bebek.map((b) => yaz(b, 4)), yaz(s.gozPx, 1), yaz(s.el, 0)].join(","))].join("\n");
 export const skorCsv = (kisiler) => "\uFEFF" + ["zaman_sn,kisi,goz_acikligi,agiz_acikligi,yana_donme_derece,asagi_egme_derece,odak_skoru",
   ...kisiler.flatMap((k) => k.v.map((s) => [yaz(s.t, 2), `"${k.ad.replace(/^[=+\-@]/, "'$&").replaceAll('"', '""')}"`, yaz(s.ear, 4), yaz(s.mar, 4), yaz(s.dy, 2), yaz(s.dp, 2), yaz(s.skor, 2)].join(",")))].join("\n");

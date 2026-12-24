@@ -92,36 +92,113 @@ export function acilariEkle(ham) {
   return ham;
 }
 
+// ---------- Kurallar (skor.py ile aynı sayılar) ----------
+const NOT_DERECE = 14, ASAGI_DERECE = 12; // baş, kişinin normalinden bu kadar aşağı eğik
+const YOK_SN = 2, YOK_UZUN_SN = 10; // yüz bu kadar görünmezse önce kafa, sonra göz cezası da tam
+const ASAGI_KORUMA_SN = 5, ASAGI_ARTIS_SN = 3; // ilk 5 sn not alıyor olabilir; sonraki 3 sn'de ceza tama çıkar
+const GOZ_YAN = 0.085, GOZ_YUKARI = 0.04, GOZ_SN = 1, GOZ_EN_AZ_PX = 8; // göz bebeğinin normalinden kayması (göz genişliğine oran)
+export const ESNEME_MAR = 0.30; // ağız bundan açıksa konuşma değil, esneme adayı
+const EL = { sn: 0.7, onceMar: 0.25, onceSn: 1.2, gozSn: 0.7, gozEnCok: 6, gozOran: 0.50, ceza: 0.9 }; // elle kapatılan esneme
+
+/** Koşulun doğru kaldığı [başlangıç, bitiş] süreleri. Tek karelik kesintiler birleştirilir. */
+export function araliklar(zaman, kosul, enAz, bosluk = 0.9) {
+  const ham = [];
+  zaman.forEach((t, i) => {
+    if (!kosul(i)) return;
+    if (ham.length && t - ham.at(-1)[1] <= bosluk) ham.at(-1)[1] = t; else ham.push([t, t]);
+  });
+  return ham.filter(([b, s]) => s - b >= enAz);
+}
+
+/** Tek karelik gözlük tanıma yanılmalarını eler: 5 karenin ortancası. 0 = yok, 1 = şeffaf, 2 = güneş gözlüğü */
+function gozlukDuzelt(g) {
+  const var_ = (i, kod) => ortanca(g.slice(Math.max(0, i - 2), i + 3).map((s) => (Number.isNaN(s.gozluk) ? NaN : +(s.gozluk === kod)))) > 0.5;
+  return g.map((_, i) => (var_(i, 2) ? 2 : var_(i, 1) ? 1 : 0));
+}
+
+/** Baş sabitken göz bebeği en az 1 sn yana ya da yukarı kayarsa kafa cezası tam sayılır. */
+function gozKaymasi(v, g) {
+  const normal = ortanca(v.map((o) => o.ear)), kullan = v.map((o, i) => o.ear / normal > 0.6 && g[i].gozPx >= GOZ_EN_AZ_PX);
+  if (!kullan.includes(true)) return;
+  const orta = [0, 1, 2, 3].map((j) => ortanca(g.filter((_, i) => kullan[i]).map((s) => s.bebek[j])));
+  const aday = v.map((o, i) => {
+    if (!kullan[i]) return false;
+    const [x1, y1, x2, y2] = g[i].bebek.map((b, j) => b - orta[j]), x = (x1 + x2) / 2, y = (y1 + y2) / 2;
+    const ayni = Math.sign(x1) === Math.sign(x2) && Math.min(Math.abs(x1), Math.abs(x2)) > 0.04; // tek gözdeki kayma çoğunlukla ölçüm hatası
+    const toplam = o.dy + Math.asin(sinirla(x / 0.4, -1, 1)) * 180 / Math.PI; // baş bir yana, göz ters yana dönükse kişi hâlâ ekrana bakıyordur
+    const yana = Math.abs(x) > GOZ_YAN && ayni && Math.abs(toplam) > 12;
+    const yukari = o.ear / normal > 0.9 && y < -GOZ_YUKARI && Math.max(y1, y2) < -0.02;
+    return Math.hypot(o.dy / 25, o.dp / 19) < 1 && (yana || yukari);
+  });
+  for (const [b, s] of araliklar(v.map((o) => o.t), (i) => aday[i], GOZ_SN))
+    v.forEach((o, i) => { if (aday[i] && o.t >= b && o.t <= s) Object.assign(o, { gozKaydi: true, hp: 1, koruma: ["goz_kaydi"] }); });
+}
+
+/** El ağzı kapatıyor VE (hemen önce ağız açılıyordu YA DA o sırada gözler kısılıyor) -> esneme */
+function elleKapaliEsneme(v) {
+  const z = v.map((o) => o.t);
+  for (const [b, s] of araliklar(z, (i) => v[i].el === 1, EL.sn)) {
+    const agiz = v.some((o) => o.t >= b - EL.onceSn && o.t <= b && o.mar > EL.onceMar);
+    const goz = araliklar(z, (i) => z[i] >= b && z[i] <= s && v[i].gozOran < EL.gozOran && !v[i].asagi, EL.gozSn).some(([i, e]) => e - i <= EL.gozEnCok);
+    if (agiz || goz) for (const o of v) if (o.t >= b && o.t <= s) {
+      o.kapaliEsneme = true;
+      if (o.mp < EL.ceza) o.mp = EL.ceza;
+    }
+  }
+}
+
+/** Uzun süre aşağı bakan ve kadrajdan çıkan kişinin puanı düşer. */
+function acigiKapat(v) {
+  const z = v.map((o) => o.t);
+  for (const [b, s] of araliklar(z, (i) => v[i].dp > ASAGI_DERECE && Math.abs(v[i].dy) < 28, ASAGI_KORUMA_SN))
+    for (const o of v) if (o.t >= b + ASAGI_KORUMA_SN && o.t <= s) {
+      const ceza = sinirla((o.t - b - ASAGI_KORUMA_SN) / ASAGI_ARTIS_SN, 0, 1);
+      if (ceza > o.hp) Object.assign(o, { hp: yuvarla(ceza, 4), koruma: ["uzun_asagi"] });
+    }
+  for (const [b, s] of araliklar(z, (i) => v[i].yuzYok, YOK_SN))
+    for (const o of v) if (o.yuzYok && o.t >= b && o.t <= s) Object.assign(o, { hp: 1, ep: +(o.t - b > YOK_UZUN_SN), mp: 0, koruma: ["kadraj_disi"] });
+}
+
 /** Her kişi için {id, v: satırlar}. Skorlar kişinin kendi normaline göre hesaplanır. */
 export function skorla(ham, { agirlik, kalibrasyon, gozluklu }) {
   const gruplar = new Map();
   for (const s of ham) (gruplar.get(s.id) ?? gruplar.set(s.id, []).get(s.id)).push(s);
-  const top = agirlik.bas + agirlik.goz + agirlik.agiz || 1, sonuc = [];
+  const sonuc = [];
   for (const [id, g] of [...gruplar].sort((a, b) => a[0] - b[0])) {
-    const var_ = g.filter((s) => !Number.isNaN(s.yaw + s.pitch + s.ear + s.mar));
-    if (!var_.length) continue; // bu kişide hiç yüz ölçülemedi
-    let kal = var_.filter((s) => s.t <= var_[0].t + kalibrasyon);
-    if (kal.length < 10) kal = var_.slice(0, Math.max(10, Math.min(var_.length, 30)));
-    const nYaw = ortanca(kal.map((s) => s.yaw)), nPitch = ortanca(kal.map((s) => s.pitch));
-    const nEar = Math.max(ortanca(kal.map((s) => s.ear)), 0.12), nMar = Math.max(ortanca(kal.map((s) => s.mar)), 0.05);
-    const gozluk = gozluklu.has(id), esik = gozluk ? 0.72 : 0.78;
-    const v = g.map((s) => {
-      const o = { t: s.t, ear: s.ear, mar: s.mar, gozOran: s.ear / nEar, dy: NaN, dp: NaN, hp: NaN, ep: NaN, mp: NaN, skor: NaN, koruma: ["olcum_yok"] };
-      o.dy = s.yaw - nYaw; o.dp = s.pitch - nPitch;
-      if (Number.isNaN(s.yaw + s.pitch + s.ear + s.mar)) return Object.assign(o, { dy: NaN, dp: NaN, sapma: NaN, asagi: false });
-      let hp = sinirla((Math.hypot(o.dy / 25, o.dp / 22) - 0.4) / 1.2, 0, 1);
-      const ep = o.gozOran >= esik ? 0 : sinirla((esik - o.gozOran) / 0.35, 0, 1);
-      let mp = sinirla(((s.mar - nMar) / nMar - 0.35) / 0.9, 0, 1);
+    const gozluk = gozlukDuzelt(g);
+    const v = g.map((s, i) => ({ t: s.t, ear: gozluk[i] === 2 ? NaN : s.ear, mar: s.mar, el: s.el, gozluk: gozluk[i], gizli: gozluk[i] === 2, yuzYok: Number.isNaN(s.yaw),
+      dy: NaN, dp: NaN, hp: NaN, ep: NaN, mp: NaN, skor: NaN, gozKaydi: false, kapaliEsneme: false, koruma: ["olcum_yok"] }));
+    // güneş gözlüğünde göz ölçülemez ama kafa ve ağız kullanılır
+    const olculdu = v.map((o, i) => !Number.isNaN(g[i].yaw + g[i].pitch + o.mar) && (o.gizli || !Number.isNaN(o.ear)));
+    const yer = v.map((_, i) => i).filter((i) => olculdu[i]);
+    if (!yer.length) continue; // bu kişide hiç yüz ölçülemedi
+    let kal = yer.filter((i) => v[i].t <= v[yer[0]].t + kalibrasyon);
+    if (kal.length < 10) kal = yer.slice(0, Math.max(10, Math.min(yer.length, 30)));
+    const nYaw = ortanca(kal.map((i) => g[i].yaw)), nPitch = ortanca(kal.map((i) => g[i].pitch)), nMar = Math.max(ortanca(kal.map((i) => v[i].mar)), 0.05);
+    let nEar = ortanca(kal.map((i) => v[i].ear));
+    if (Number.isNaN(nEar)) nEar = ortanca(yer.map((i) => v[i].ear)); // ilk saniyelerde güneş gözlüğü varsa
+    nEar = Math.max(nEar, 0.12);
+    const esik = gozluklu.has(id) ? 0.70 : 0.76;
+    const gozCezasi = v.map((o, i) => { o.gozOran = o.ear / nEar; return olculdu[i] && !o.gizli ? (o.gozOran >= esik ? 0 : sinirla((esik - o.gozOran) / 0.33, 0, 1)) : NaN; });
+    v.forEach((o, i) => {
+      if (!olculdu[i]) return;
+      const dy = g[i].yaw - nYaw, dp = g[i].pitch - nPitch;
+      let hp = sinirla(Math.hypot(dy / 25, dp / 19) - 0.37, 0, 1), ep = o.gizli ? 0 : gozCezasi[i], mp = sinirla(((o.mar - nMar) / nMar - 2) / 3, 0, 1);
       o.koruma = [];
-      if (o.dp > 14 && Math.abs(o.dy) < 28 && ep < 0.35) { hp *= 0.45; o.koruma.push("not_alma"); }
-      if (mp > 0.4 && ep < 0.2 && hp < 0.25) { mp *= 0.35; o.koruma.push("konusma"); }
-      if (mp > 0.55 && hp < 0.25 && ep < 0.25) { mp *= 0.5; o.koruma.push("esneme"); }
-      [o.hp, o.ep, o.mp, o.dy, o.dp] = [yuvarla(hp, 4), yuvarla(ep, 4), yuvarla(mp, 4), yuvarla(o.dy, 2), yuvarla(o.dp, 2)];
-      o.skor = 100 * (1 - (agirlik.bas * o.hp + agirlik.goz * o.ep + agirlik.agiz * o.mp) / top);
-      o.sapma = Math.hypot(o.dy / 25, o.dp / 22);
-      o.asagi = o.dp > 12 && Math.abs(o.dy) < 28;
-      return o;
+      if (gozCezasi[i] > 0.3 && gozCezasi[i - 1] < 0.1 && gozCezasi[i + 1] < 0.1) { ep *= 0.35; o.koruma.push("goz_kirpma"); } // tek karelik kapalı göz
+      if (dp > NOT_DERECE && Math.abs(dy) < 28 && ep < 0.35) { hp *= 0.45; o.koruma.push("not_alma"); }
+      if (mp > 0.4 && ep < 0.2 && hp < 0.25 && o.mar <= ESNEME_MAR) { mp *= 0.35; o.koruma.push("konusma"); }
+      if (mp > 0.55 && hp < 0.25 && ep < 0.25) { mp *= 0.9; o.koruma.push("esneme"); }
+      Object.assign(o, { hp: yuvarla(hp, 4), ep: o.gizli ? NaN : yuvarla(ep, 4), mp: yuvarla(mp, 4), dy: yuvarla(dy, 2), dp: yuvarla(dp, 2) });
     });
+    for (const o of v) { o.sapma = Math.hypot(o.dy / 25, o.dp / 22); o.asagi = o.dp > ASAGI_DERECE && Math.abs(o.dy) < 28; }
+    gozKaymasi(v, g);
+    elleKapaliEsneme(v);
+    acigiKapat(v);
+    for (const o of v) { // göz ölçülemediyse ağırlığı kafa ve ağza dağıtılır
+      const gozVar = !Number.isNaN(o.ep), top = agirlik.bas + agirlik.agiz + (gozVar ? agirlik.goz : 0);
+      o.skor = top > 0 ? 100 * (1 - (agirlik.bas * o.hp + (gozVar ? agirlik.goz * o.ep : 0) + agirlik.agiz * o.mp) / top) : agirlik.goz > 0 ? NaN : 100;
+    }
     sonuc.push({ id, v });
   }
   return sonuc;

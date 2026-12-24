@@ -1,5 +1,6 @@
 // PDF rapor: grafik, kişi kartları, ısı haritası ve yazılı özet
 import { isiRengi, sureYaz, SAYIM_AD } from "./rapor.js";
+import { figurPng } from "./kursu.js";
 
 const MOR = [124, 58, 237], KOYU = [46, 16, 101];
 let yazi;
@@ -16,7 +17,7 @@ async function hazirla() {
   }));
 }
 
-export async function pdfYap(r, foto, grafikPng) {
+export async function pdfYap(r, foto, grafikPng, anFoto) {
   await hazirla();
   const pdf = new window.jspdf.jsPDF({ unit: "mm", format: "a4", compress: true }), SOL = 12, EN = 186, ALT = 283;
   ["normal", "bold"].forEach((s, i) => { pdf.addFileToVFS(s + ".ttf", yazi[i]); pdf.addFont(s + ".ttf", "D", s); });
@@ -24,11 +25,11 @@ export async function pdfYap(r, foto, grafikPng) {
   const kalem = (kalin, boy, renk = KOYU) => pdf.setFont("D", kalin ? "bold" : "normal").setFontSize(boy).setTextColor(...renk);
   const yer = (mm) => { if (y + mm > ALT) { pdf.addPage(); y = 15; } };
   const bolum = (ad, gerek = 20) => { y += 5; yer(gerek); kalem(1, 13, MOR).text(ad, SOL, y + 4); y += 9; };
-  const liste = (l) => l.forEach((m) => {
+  const liste = (l, sirali) => l.forEach((m, i) => {
     kalem(0, 9.5);
-    const s = pdf.splitTextToSize(m, EN - 5);
+    const s = pdf.splitTextToSize(m, EN - 7);
     yer(s.length * 4.8);
-    pdf.text("•", SOL, y + 3.2).text(s, SOL + 5, y + 3.2);
+    pdf.text(sirali ? `${i + 1}.` : "•", SOL, y + 3.2).text(s, SOL + (sirali ? 7 : 5), y + 3.2);
     y += s.length * 4.8 + 0.8;
   });
   const sigdir = (m, en) => { while (pdf.getTextWidth(m) > en && m.length > 2) m = m.slice(0, -2) + "…"; return m; };
@@ -67,6 +68,22 @@ export async function pdfYap(r, foto, grafikPng) {
   r.isi.bas.forEach((s, j) => { if (j % adim === 0) pdf.text(sureYaz(s), hx + j * he, y + 3); });
   y += 4;
   bolum("Skor nerede, neden düştü?"); liste(r.dususYazi.length ? r.dususYazi : ["Belirgin bir düşüş yok."]);
+  if (r.kursu.length) {
+    bolum("En dikkatsizler kürsüsü", 95);
+    const se = 52, taban = y + 82;
+    for (const [i, x] of r.kursu.entries()) {
+      const sx = SOL + (EN - 3 * se - 8) / 2 + [1, 0, 2][i] * (se + 4), sb = [42, 35, 30][i], orta = sx + se / 2;
+      pdf.addImage(await figurPng(i, x.k, foto[x.k.id], anFoto[x.anahtar]?.kesik && (anFoto[x.anahtar].kareler[anFoto[x.anahtar].ana] ?? anFoto[x.anahtar].kareler[0])), "PNG", orta - 14, taban - sb - 37.5, 28, 37.8);
+      pdf.setFillColor(...[[76, 29, 149], [91, 33, 182], [109, 40, 217]][i]).rect(sx, taban - sb, se, sb, "F");
+      const orta_ = { align: "center" }, beyaz = [255, 255, 255];
+      kalem(1, 17, beyaz).text(`${i + 1}.`, orta, taban - sb + 8, orta_);
+      kalem(1, 10.5, beyaz); pdf.text(sigdir(x.k.ad, se - 6), orta, taban - sb + 14, orta_);
+      kalem(0, 8.5, beyaz); pdf.text(pdf.splitTextToSize(x.yazi, se - 6), orta, taban - sb + 19, orta_);
+      kalem(0, 7.5, beyaz).text(x.ne, orta, taban - 2.5, orta_);
+    }
+    y = taban + 5;
+    liste(r.anYazi, 1);
+  }
   bolum("Yanlış alarm olabilecek yerler"); liste(r.notlar);
   return pdf.output("blob");
 }
